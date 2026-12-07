@@ -1,6 +1,14 @@
 # Stop Sticks
 
 Throwable police stop sticks for FiveM. Grab them from an emergency vehicle's trunk, throw them across the road, and reel them in with the pull cord. Tires that roll over them burst.
+Preview : https://github.com/user-attachments/assets/31181350-5e3d-4625-b460-6675352a36f2
+
+
+
+
+
+
+
 
 ## Requirements
 
