@@ -145,8 +145,10 @@ end)
 RegisterNetEvent('stopsticks:pickup', function(id)
     local src, dep = source, deployments[id]
     if tooFast(src, 'action', 250) then return end
-    if not dep or dep.holder or not canUse(src) or not nearStick(src, dep, Shared.interactDistance + 2.0) then return end
-    if holding(src) then return end
+    -- also the holder folding their own reeled-in stick
+    if not dep or dep.carried or (dep.holder and dep.holder ~= src) or not canUse(src) then return end
+    if not nearStick(src, dep, Shared.interactDistance + 2.0) then return end
+    if dep.holder ~= src and holding(src) then return end
     local pos = pedPos(src)
     dep.holder, dep.carried, dep.len, dep.throwVel, dep.hand = src, true, 1.0, nil, { pos.x, pos.y, pos.z }
     publish()

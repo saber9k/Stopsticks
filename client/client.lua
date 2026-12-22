@@ -724,7 +724,7 @@ end
 
 local grip
 local GRIP_BLOCKED = { 14, 15, 16, 17, 24, 25, 37, 140, 141, 142, 257, 261, 262, 263, 264 }
-local lastScroll = 0
+local lastScroll, lastFold = 0, 0
 
 -- Take the reel weapon away and give back the previous weapon
 local function releaseGrip()
@@ -772,6 +772,15 @@ CreateThread(function()
                 and GetGameTimer() - lastScroll >= 50 then
                 lastScroll = GetGameTimer()
                 TriggerServerEvent('stopsticks:reel', held)
+            end
+            -- Fully reeled in and the stick is at your feet: fold it back into your hand
+            if sim and not sim.carried and sim.stringLen <= Shared.stringMin + 0.05 and GetGameTimer() - lastFold > 1000 then
+                local n = sim.nodes[sim.stick[1]]
+                if #(GetEntityCoords(ped) - vector3(n.x, n.y, n.z)) <= Shared.interactDistance then
+                    lastFold = GetGameTimer()
+                    playPickup()
+                    TriggerServerEvent('stopsticks:pickup', held)
+                end
             end
             if not IsPedInAnyVehicle(ped, false) then
                 showHelp(dep.carried and 'Hold ~INPUT_AIM~ then ~INPUT_ATTACK~ to throw stop sticks~n~Store them in a police trunk with third eye'
