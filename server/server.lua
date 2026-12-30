@@ -2,18 +2,15 @@
 
 local deployments = {}
 local nextId = 0
-local NODES = Shared.stickSegments + 1
+local SEGS = 8 -- same as in client.lua
+local NODES = SEGS + 1
 local chainLength = Config.stringLength + Shared.stickLength
 
 local function publish() GlobalState.stopsticks = deployments end
 
-local function canUse(src)
-    return not Config.permission or IsPlayerAceAllowed(src, Config.permission)
-end
-
-local function notify(src, msg)
-    TriggerClientEvent('stopsticks:notify', src, msg)
-end
+local canUse, notify = Integration.canUse, Integration.notify
+local function giveItem(src) return not Config.inventory or Integration.giveItem(src) end
+local function takeItem(src) return not Config.inventory or Integration.takeItem(src) end
 
 -- A real number that isn't NaN or infinite (NaN slips through every < / > check)
 local function finite(n)
@@ -75,6 +72,22 @@ local function nearestVehicle(src)
     return best
 end
 
+local function newCarried(src)
+    local ped = GetPlayerPed(src)
+    local pos = GetEntityCoords(ped)
+    local h = math.rad(GetEntityHeading(ped))
+    local fx, fy = -math.sin(h), math.cos(h)
+    local pts, seg = {}, Shared.stickLength / SEGS
+    for i = 0, NODES - 1 do
+        pts[#pts + 1] = pos.x + fx * (0.5 + i * seg * 0.1)
+        pts[#pts + 1] = pos.y + fy * (0.5 + i * seg * 0.1)
+        pts[#pts + 1] = pos.z
+    end
+    nextId = nextId + 1
+    deployments[tostring(nextId)] = { holder = src, carried = true, len = 1.6, pts = pts, hand = { pos.x, pos.y, pos.z } }
+    publish()
+end
+
 RegisterNetEvent('stopsticks:take', function()
     local src = source
     if tooFast(src, 'action', 250) then return end
@@ -85,19 +98,9 @@ RegisterNetEvent('stopsticks:take', function()
     local veh = nearestVehicle(src)
     if not veh then return notify(src, 'No vehicle nearby.') end
     if Entity(veh).state.StopSticksAvailable == false then return notify(src, "This vehicle's stop sticks are already out.") end
+    if not giveItem(src) then return notify(src, 'No room in your inventory for stop sticks.') end
     Entity(veh).state:set('StopSticksAvailable', false, true)
-    local pos = GetEntityCoords(ped)
-    local h = math.rad(GetEntityHeading(ped))
-    local fx, fy = -math.sin(h), math.cos(h)
-    local pts, seg = {}, Shared.stickLength / Shared.stickSegments
-    for i = 0, NODES - 1 do
-        pts[#pts + 1] = pos.x + fx * (0.5 + i * seg * 0.1)
-        pts[#pts + 1] = pos.y + fy * (0.5 + i * seg * 0.1)
-        pts[#pts + 1] = pos.z
-    end
-    nextId = nextId + 1
-    deployments[tostring(nextId)] = { holder = src, carried = true, len = 1.0, pts = pts, hand = { pos.x, pos.y, pos.z } }
-    publish()
+    newCarried(src)
 end)
 
 RegisterNetEvent('stopsticks:sync', function(id, pts, hand, len)
@@ -138,6 +141,7 @@ RegisterNetEvent('stopsticks:throw', function(id, vel)
     if not dep or dep.holder ~= src or not dep.carried or type(vel) ~= 'table' then return end
     local x, y, z = vel[1], vel[2], vel[3]
     if not (finite(x) and finite(y) and finite(z)) or math.sqrt(x * x + y * y + z * z) > Shared.throwMaxSpeed + 0.5 then return end
+    if not takeItem(src) then return end
     dep.carried, dep.throwVel = false, { x, y, z }
     publish()
 end)
@@ -149,8 +153,9 @@ RegisterNetEvent('stopsticks:pickup', function(id)
     if not dep or dep.carried or (dep.holder and dep.holder ~= src) or not canUse(src) then return end
     if not nearStick(src, dep, Shared.interactDistance + 2.0) then return end
     if dep.holder ~= src and holding(src) then return end
+    if not giveItem(src) then return notify(src, 'No room in your inventory for stop sticks.') end
     local pos = pedPos(src)
-    dep.holder, dep.carried, dep.len, dep.throwVel, dep.hand = src, true, 1.0, nil, { pos.x, pos.y, pos.z }
+    dep.holder, dep.carried, dep.len, dep.throwVel, dep.hand = src, true, 1.6, nil, { pos.x, pos.y, pos.z }
     publish()
 end)
 
@@ -170,16 +175,50 @@ RegisterNetEvent('stopsticks:store', function(id)
     if not dep or dep.holder ~= src or not dep.carried then return end
     local veh = nearestVehicle(src)
     if not veh then return notify(src, 'No vehicle nearby.') end
+    if not takeItem(src) then return end
     Entity(veh).state:set('StopSticksAvailable', true, true)
     deployments[id] = nil
     publish()
 end)
 
+-- The item was used: take the sticks in hand, or put them away again
+local function useItem(src)
+    if not Config.inventory or tooFast(src, 'action', 250) then return end
+    for id, d in pairs(deployments) do
+        if d.holder == src then
+            if not d.carried then return notify(src, 'Reel in or drop your deployed stop sticks first.') end
+            deployments[id] = nil
+            return publish()
+        end
+    end
+    if not canUse(src) then return notify(src, 'You are not allowed to use stop sticks.') end
+    if Integration.hasItem(src) and GetVehiclePedIsIn(GetPlayerPed(src), false) == 0 then newCarried(src) end
+end
+RegisterNetEvent('stopsticks:useItem', function() useItem(source) end)
+exports('useItem', useItem)
+
+-- Item dropped, given away or removed while the sticks are in hand: take them out of the hand too
+if Config.inventory then
+    CreateThread(function()
+        while true do
+            Wait(1000)
+            local changed = false
+            for id, d in pairs(deployments) do
+                if d.carried and d.holder and not Integration.hasItem(d.holder) then deployments[id], changed = nil, true end
+            end
+            if changed then publish() end
+        end
+    end)
+end
+
 AddEventHandler('playerDropped', function()
     local src, changed = source, false
     lastEvent[src] = nil
-    for _, dep in pairs(deployments) do
-        if dep.holder == src then dep.holder, changed = nil, true end
+    for id, dep in pairs(deployments) do
+        if dep.holder == src then
+            dep.holder, changed = nil, true
+            if dep.carried and Config.inventory then deployments[id] = nil end -- they still have the item
+        end
     end
     if changed then publish() end
 end)

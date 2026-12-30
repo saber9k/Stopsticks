@@ -16,6 +16,40 @@ Preview : https://github.com/user-attachments/assets/31181350-5e3d-4625-b460-667
 
 Settings are in `config.lua`.
 
+## Integration (optional)
+
+Works standalone. To use your own framework, inventory or notifications, edit the short functions in `server/integration.lua`:
+
+| Function | Purpose |
+|---|---|
+| `canUse(src)` | Who can use stop sticks (job or duty check) |
+| `notify(src, msg)` | Show a message |
+| `hasItem(src)` | Does the player have the item |
+| `giveItem(src)` / `takeItem(src)` | Give or take one item, return `true` if it worked |
+
+### Making the sticks an item
+
+1. Fill in `hasItem`, `giveItem` and `takeItem`, and set `inventory = true` in `config.lua`.
+2. Add a `stopsticks` item to your inventory.
+3. Make using the item call one of these:
+   - Server: `exports.stopsticks:useItem(src)`
+   - Client: `exports.stopsticks:useItem()`
+
+Using the item takes the sticks in hand, using it again puts them away. Grabbing or picking them up gives the item, throwing or storing them takes it.
+
+Example item for ox_inventory:
+
+```lua
+['stopsticks'] = {
+    label = 'Stop Sticks',
+    weight = 3000,
+    stack = false,
+    client = { export = 'stopsticks.useItem' },
+},
+```
+
+If your inventory or anticheat removes unknown weapons, allow `WEAPON_STOPREEL` (the reel in your hand). For ox_inventory, put this in `server.cfg` before it starts: `setr inventory:ignoreweapons ["WEAPON_STOPREEL"]`
+
 ## Controls
 
 | Key | Action |

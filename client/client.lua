@@ -1,7 +1,6 @@
 -- Each stop stick is a chain of points (reel, string, stick) simulated on every nearby client;
 -- the props and rope are just drawn on top. A point's speed = x/y/z - prevX/Y/Z; invMass 0 = pinned.
 
--- Fixed values (not settings)
 local Tune = {
     reel = {
         model = `stopsticks_reel`,
@@ -25,8 +24,19 @@ local Tune = {
     stickFrictionSide = 0.5,
     iterations = 10,
     stringRadius = 0.005,
+    stringDrag = 0.08,        -- calms the string while it hangs in the air; 0 = swings freely
     reeling = { fade = 0.45, animSpeed = 0.5, dict = 'random@mugging4', anim = 'struggle_loop_b_thief' },
     throw = { angle = 35.0, minRange = 2.0, compensation = 1.08, releaseDelay = 450, dict = 'anim@heists@narcotics@trash', anim = 'throw_b' },
+    carry = {
+        dict = 'stopsticks_hold', hold = 'carry', aim = 'ready',
+        grip = vec3(0.115, 0.0, -0.008), -- inside the closed fingers, seen from the right hand bone
+        strap = 0.10,  -- grip bar to the sleeve, matches the model
+        hang = 0.9,    -- 0 = sticks straight out from the arm, higher = hangs down more
+        splay = 8.0,   -- degrees each half opens
+        swing = 10.0,  -- lower = swings behind the arm more
+        stringSag = 0.3,     -- metres the string droops between the hands
+        stringForward = 0.3, -- metres it bows out in front, so it doesn't run through the body
+    },
     trunk = { doorIndex = 5, openThreshold = 0.5, dict = 'mini@repair', anim = 'fixing_a_ped', ms = 1800 },
     wheels = {
         { bone = 'wheel_lf', index = 0 }, { bone = 'wheel_rf', index = 1 },
@@ -38,10 +48,11 @@ local Tune = {
 }
 
 local HAND_BONE = 0xDEAD -- SKEL_R_Hand
+local FOREARM_BONE = 28252 -- SKEL_R_Forearm
 local LEFT_HAND = 18905 -- SKEL_L_Hand
 local STEP = 1.0 / 60.0
 local GRAVITY = 9.81 * STEP * STEP
-local SEGS = Shared.stickSegments
+local SEGS = 8 -- stopsticks_N models; the fold is built for exactly 8
 local SEG_LEN = Shared.stickLength / SEGS
 local STICK_W = 1.0 / Tune.stickNodeMass
 local STRING_W = 1.0 / Tune.stringNodeMass
@@ -59,8 +70,12 @@ local me = GetPlayerServerId(PlayerId())
 local pieceModels = {}
 for i = 1, SEGS do pieceModels[i] = joaat('stopsticks_' .. i) end
 
-local stringType = RegisterRopeData(64, Tune.stringRadius, 'rope', 'rope_n', 1.0, 1.0, 8.775, 0.97, 30.0, 0.25, 1.775, Config.stringColor)
-if not stringType or stringType < 0 then stringType = 3 end
+local function stringType(sections)
+    local t = RegisterRopeData(sections, Tune.stringRadius, 'rope', 'rope_n', 1.0, 1.0, 8.775, 0.97, 30.0, 0.25, 1.775, Config.stringColor)
+    return t and t >= 0 and t or 3
+end
+-- 64 sections squeezed into a short string draw as flickering holes, so a short one gets 16
+local longString, shortString = stringType(64), stringType(16)
 
 ---------------------------------------------------------------- chain build
 
@@ -86,7 +101,6 @@ local function addRope(sim, ai, bx, by, bz, links, length)
     return first
 end
 
--- Build the whole chain (reel, cord, stick) for a deployment from the server state
 local function buildSim(dep)
     local sim = { nodes = {}, constraints = {}, bends = {}, stringCons = {}, stick = {}, objs = {},
         correctFrames = 0, stepTime = 0.0, lastSync = 0, reelVel = 0.0, leftUntil = 0, carried = dep.carried, stringLen = dep.len or Config.stringLength }
@@ -147,7 +161,7 @@ end
 local function step(sim)
     local nodes = sim.nodes
     local count = #nodes
-    local moved = 0.0 -- fastest point this step (squared distance)
+    local moved = 0.0
     if sim.reelVel > 0.01 then
         sim.stringLen = math.max(Shared.stringMin, sim.stringLen - sim.reelVel * STEP)
         sim.reelVel = sim.reelVel * REEL_FADE
@@ -166,6 +180,10 @@ local function step(sim)
         local n = nodes[i]
         if n.invMass > 0 then
             local vx, vy, vz = n.x - n.prevX, n.y - n.prevY, n.z - n.prevZ
+            if not n.stick and not sim.freeSpool and n.z > n.ground + n.radius + 0.03 then
+                local keep = 1.0 - Tune.stringDrag
+                vx, vy, vz = vx * keep, vy * keep, vz * keep
+            end
             moved = math.max(moved, vx * vx + vy * vy + vz * vz)
             if n.z <= n.ground + n.radius + 0.03 then
                 local p, q = nodes[math.max(i - 1, 1)], nodes[math.min(i + 1, count)]
@@ -201,7 +219,7 @@ local function step(sim)
             local n = nodes[i]
             local floor = n.ground + n.radius
             -- Lift oz too, or the push-out becomes upward speed and rocks launch the stick
-            if n.z < floor then n.z, n.prevZ = floor, math.max(n.prevZ, floor) end
+            if n.z < floor and n.invMass > 0 then n.z, n.prevZ = floor, math.max(n.prevZ, floor) end
         end
     end
     -- Ease toward the holder's last synced position. Never while reeling: that position is
@@ -215,7 +233,7 @@ local function step(sim)
             worst = math.max(worst, (t[o + 1] - n.x) ^ 2 + (t[o + 2] - n.y) ^ 2)
         end
         if worst < 0.25 ^ 2 then
-            sim.correctFrames = 0 -- close enough, leave it alone
+            sim.correctFrames = 0
         else
             for j, idx in ipairs(sim.stick) do
                 local n, o = nodes[idx], (j - 1) * 3
@@ -244,7 +262,6 @@ local function refreshGround(sim)
     end
 end
 
--- The stick joints' positions, rounded, to send to the server
 local function stickPoints(sim)
     local pts = {}
     for _, idx in ipairs(sim.stick) do
@@ -263,32 +280,67 @@ end
 
 ---------------------------------------------------------------- carry / throw
 
--- Where each stick joint sits when folded in half in the hand
-local function foldPose(ped)
-    local h = GetPedBoneCoords(ped, HAND_BONE, 0.0, 0.0, 0.0)
-    local f = GetEntityForwardVector(ped)
-    local r = vector3(f.y, -f.x, 0.0)
-    local half = math.floor(SEGS / 2)
-    local back = -half * SEG_LEN / 2
+local function norm(v)
+    local l = #v
+    return l > 0.0001 and v / l or vector3(0.0, 0.0, -1.0)
+end
+
+-- Where each stick joint sits while carried: folded in four, both folds hanging from the red strap.
+-- Worked out from the arm bones, so every player sees the same without extra syncing
+local function foldPose(sim, ped)
+    local c, up = Tune.carry, vector3(0.0, 0.0, 1.0)
+    local grip = GetPedBoneCoords(ped, HAND_BONE, c.grip.x, c.grip.y, c.grip.z)
+    local arm = GetPedBoneCoords(ped, HAND_BONE, 0.0, 0.0, 0.0) - GetPedBoneCoords(ped, FOREARM_BONE, 0.0, 0.0, 0.0)
+    local want = norm(norm(arm) - up * c.hang)
+    sim.hang = sim.hang and norm(sim.hang + (want - sim.hang) * (1.0 - math.exp(-c.swing * GetFrameTime()))) or want
+    local dir, f = sim.hang, GetEntityForwardVector(ped)
+    local lean = math.sqrt(dir.x * dir.x + dir.y * dir.y) -- 0 = arm hangs down, 1 = arm straight out
+    -- the way the sticks lean; towards the ped's back when the arm hangs, so they never spin round
+    local bias = 0.6 * (1.0 - lean) ^ 2
+    local flat = norm(vector3(dir.x - f.x * bias, dir.y - f.y * bias, 0.0))
+    local most = math.min(1.0, lean / 0.6)
+    local down = math.atan(-dir.z, lean * most) -- a hanging arm lets them drop straight down
+    local open = math.rad(c.splay) * math.max(0.35, most)
+    -- Fit between hand and road: slide the sections into each other, and only if that isn't enough lean outwards
+    local room = grip.z - (GetEntityCoords(ped).z - 1.0) - 0.04
+    down = math.min(down, math.asin(math.max(0.0, math.min(1.0, room / (c.strap + SEG_LEN)))))
+    local len = 2 * SEG_LEN
+    if down > 0.1 then len = math.max(SEG_LEN, math.min(len, room / math.sin(down) - c.strap)) end
+    -- joints per half: hand, out, fold, back (then the hand again); the last section always ends at the hand
+    local out = { [0] = 0.0, len - SEG_LEN, len, SEG_LEN }
     local pose = {}
     for k = 0, SEGS do
-        local along = k <= half and back + k * SEG_LEN or back + (SEGS - k) * SEG_LEN
-        local side = k < half and 0.03 or (k > half and -0.03 or 0.0)
-        pose[k + 1] = h + f * along + r * side - vector3(0.0, 0.0, 0.05)
+        local angle, reach = down + (k < 4 and -open or open), c.strap + out[k % 4]
+        pose[k + 1] = grip + (flat * math.cos(angle) - up * math.sin(angle)) * reach
     end
+    sim.flat = flat
     return pose
 end
 
--- Pin the stick joints to the folded-in-hand pose
 local function holdFolded(sim, ped)
-    local pose = foldPose(ped)
+    local pose = foldPose(sim, ped)
     for k, idx in ipairs(sim.stick) do
         local n, p = sim.nodes[idx], pose[k]
         n.invMass, n.x, n.y, n.z, n.prevX, n.prevY, n.prevZ = 0.0, p.x, p.y, p.z, p.x, p.y, p.z
     end
 end
 
--- Where a throw starts (the folded stick in the hand)
+-- While carried the string is a plain curve between the hands: the physics can't keep such a
+-- short, light string from stretching to the ground and swinging about
+local function hangString(sim, ped)
+    local c, last = Tune.carry, sim.stick[1]
+    local a, b, f = sim.nodes[1], sim.nodes[last], GetEntityForwardVector(ped)
+    for i = 2, last - 1 do
+        local n, t = sim.nodes[i], (i - 1) / (last - 1)
+        local bow = 4.0 * t * (1.0 - t)
+        n.x = a.x + (b.x - a.x) * t + f.x * c.stringForward * bow
+        n.y = a.y + (b.y - a.y) * t + f.y * c.stringForward * bow
+        n.z = a.z + (b.z - a.z) * t - c.stringSag * bow
+        n.prevX, n.prevY, n.prevZ = n.x, n.y, n.z
+    end
+    sim.reelVel, sim.stepTime = 0.0, 0.0
+end
+
 local function throwOrigin(ped)
     return GetPedBoneCoords(ped, HAND_BONE, 0.0, 0.0, 0.0) - vector3(0.0, 0.0, 0.05)
 end
@@ -312,12 +364,12 @@ local function launch(sim, vel)
     local v = vel and vector3(vel[1], vel[2], vel[3]) or vector3(0.0, 0.0, 0.0)
     local dir = vel and (math.abs(vel[1]) + math.abs(vel[2]) > 0.001) and { vel[1], vel[2] } or nil
     local stick = sim.stick
-    local first, mid = sim.nodes[stick[1]], sim.nodes[stick[math.floor(#stick / 2) + 1]]
-    local dx, dy = dir and dir[1] or mid.x - first.x, dir and dir[2] or mid.y - first.y
+    local first, fold = sim.nodes[stick[1]], sim.nodes[stick[3]] -- at the hand, and the far end of the fold
+    local dx, dy = dir and dir[1] or fold.x - first.x, dir and dir[2] or fold.y - first.y
     local l = math.sqrt(dx * dx + dy * dy)
     if l > 0.0001 then
         dx, dy = dx / l, dy / l
-        local cx, cy, cz = (first.x + mid.x) / 2, (first.y + mid.y) / 2, first.z
+        local cx, cy, cz = first.x, first.y, first.z
         for k, idx in ipairs(stick) do
             local n, along = sim.nodes[idx], (k - 1 - SEGS / 2) * SEG_LEN
             n.x, n.y, n.z = cx + dx * along, cy + dy * along, cz
@@ -328,7 +380,7 @@ local function launch(sim, vel)
         n.invMass = STICK_W
         n.prevX, n.prevY, n.prevZ = n.x - v.x * STEP, n.y - v.y * STEP, n.z - v.z * STEP
     end
-    sim.carried = false
+    sim.carried, sim.hang = false, nil
     sim.freeSpool = GetGameTimer() + 2000
     sim.targetLen = nil
     -- the throwing arm is still swinging: keep the reel in the left hand until the anim ends
@@ -361,27 +413,34 @@ local function ensureVisuals(sim)
             sim.objs[i] = obj
         end
     end
-    if not sim.rope or not DoesRopeExist(sim.rope) then
-        local n = sim.nodes[1]
-        sim.rope = AddRope(n.x, n.y, n.z, 0.0, 0.0, 0.0, Config.stringLength, stringType, Config.stringLength, 0.5, 1.0, false, false, false, 1.0, false, 0)
+    local short = sim.stringLen < (sim.shortRope and 6.0 or 4.0) -- two limits, so it doesn't flip back and forth
+    if short ~= sim.shortRope or not sim.rope or not DoesRopeExist(sim.rope) then
+        if sim.rope and DoesRopeExist(sim.rope) then DeleteRope(sim.rope) end
+        local n, len = sim.nodes[1], short and 6.0 or Config.stringLength
+        sim.rope = AddRope(n.x, n.y, n.z, 0.0, 0.0, 0.0, len, short and shortString or longString, len, 0.5, 1.0, false, false, false, 1.0, false, 0)
+        sim.shortRope = short
     end
     return true
 end
 
--- Put a stick piece at point a, facing point b
-local function placeAlong(obj, a, b)
+-- Put a stick piece at point a, facing point b. `flat` (while carried) fixes which way it leans,
+-- so a piece hanging straight down doesn't spin
+local function placeAlong(obj, a, b, flat)
     local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
     local len = math.sqrt(dx * dx + dy * dy + dz * dz)
     if len < 0.0001 then return end
     dx, dy, dz = dx / len, dy / len, dz / len
     SetEntityCoordsNoOffset(obj, a.x, a.y, a.z, false, false, false)
-    SetEntityRotation(obj, math.deg(math.asin(dz)), 0.0, GetHeadingFromVector_2d(dx, dy), 2, false)
+    if flat then
+        SetEntityRotation(obj, math.deg(math.atan(dz, dx * flat.x + dy * flat.y)), 0.0, GetHeadingFromVector_2d(flat.x, flat.y), 2, false)
+    else
+        SetEntityRotation(obj, math.deg(math.asin(dz)), 0.0, GetHeadingFromVector_2d(dx, dy), 2, false)
+    end
 end
 
--- Move the props and rope onto the current chain points
 local function render(sim)
     local nodes = sim.nodes
-    for i = 1, SEGS do placeAlong(sim.objs[i], nodes[sim.stick[i]], nodes[sim.stick[i + 1]]) end
+    for i = 1, SEGS do placeAlong(sim.objs[i], nodes[sim.stick[i]], nodes[sim.stick[i + 1]], sim.carried and sim.flat) end
     local reel = sim.reel and DoesEntityExist(sim.reel) and sim.reel
     if reel then SetEntityVisible(reel, not sim.held or sim.reelInLeft, false) end
     if reel and not sim.held then
@@ -439,7 +498,6 @@ local function sweepSegment(a, b, from, to)
     return false
 end
 
--- Burst any of this vehicle's tires that crossed the stick since last frame
 local function checkVehicle(vehicle, segments)
     local now = GetGameTimer()
     local prev = lastWheel[vehicle]
@@ -591,7 +649,7 @@ CreateThread(function()
                     if ped then holdFolded(sim, ped) end
                     launch(sim, not dep.carried and dep.throwVel or nil)
                 end
-                if carryNow and not sim.carried then sim.stringLen, sim.targetLen = dep.len or 1.0, nil end
+                if carryNow and not sim.carried then sim.stringLen, sim.targetLen = dep.len or 1.6, nil end
                 sim.carried = carryNow
                 if carryNow then holdFolded(sim, ped) end
                 if sim.freeSpool and GetGameTimer() > sim.freeSpool then sim.freeSpool = nil end
@@ -608,7 +666,10 @@ CreateThread(function()
                 -- until the server changes it or someone reels it in
                 local asleep = not hand and not sim.carried and sim.still > 60
                     and sim.reelVel < 0.01 and sim.correctFrames == 0
-                if not asleep then
+                if sim.carried then
+                    hangString(sim, ped)
+                    refreshGround(sim)
+                elseif not asleep then
                     local moved = 0.0
                     sim.stepTime = math.min(sim.stepTime + GetFrameTime(), STEP * 3)
                     while sim.stepTime >= STEP do
@@ -660,12 +721,32 @@ local function showHelp(text)
     EndTextCommandDisplayHelp(0, false, false, -1)
 end
 
+local animUntil = 0 -- a one-off animation (throw, pickup, trunk) is playing until then
+
 local function playAnim(dict, anim, ms)
     local ped = PlayerPedId()
+    animUntil = GetGameTimer() + ms
     RequestAnimDict(dict)
     local t = GetGameTimer() + 1000
     while not HasAnimDictLoaded(dict) and GetGameTimer() < t do Wait(0) end
+    animUntil = GetGameTimer() + ms
     TaskPlayAnim(ped, dict, anim, 8.0, -8.0, ms, 48, 0, false, false, false)
+end
+
+local holdClip, holdAt = nil, 0
+-- Keep the arms in a carry pose (`clip`), or let go of it (nil)
+local function updateHold(ped, clip)
+    local dict, now = Tune.carry.dict, GetGameTimer()
+    if not clip then
+        if holdClip then StopAnimTask(ped, dict, holdClip, 3.0) end
+        holdClip = nil
+        return
+    end
+    if now < animUntil or IsPedRagdoll(ped) or IsEntityPlayingAnim(ped, dict, clip, 3) then return end
+    if clip == holdClip and now - holdAt < 300 then return end
+    if not HasAnimDictLoaded(dict) then RequestAnimDict(dict) return end
+    TaskPlayAnim(ped, dict, clip, 4.0, -4.0, -1, 49, 0, false, false, false)
+    holdClip, holdAt = clip, now
 end
 
 local function playPickup() playAnim('pickup_object', 'pickup_low', 1000) end
@@ -692,7 +773,6 @@ local function aimTarget(from)
     return vector3(x, y, z)
 end
 
--- Draw the throw arc, landing ring and where the stick will lie
 local function drawAim(from, target, vel)
     local g = 9.81
     local tz = vel[3] * vel[3] + 2 * g * (from.z - target.z)
@@ -711,7 +791,6 @@ local function drawAim(from, target, vel)
 end
 
 local throwing = false
--- Play the throw animation, then send the throw to the server
 local function throwSticks(id, target)
     if throwing then return end
     throwing = true
@@ -726,10 +805,10 @@ local grip
 local GRIP_BLOCKED = { 14, 15, 16, 17, 24, 25, 37, 140, 141, 142, 257, 261, 262, 263, 264 }
 local lastScroll, lastFold = 0, 0
 
--- Take the reel weapon away and give back the previous weapon
 local function releaseGrip()
     if not grip then return end
     local ped, w = PlayerPedId(), Tune.reel.weapon
+    updateHold(ped, nil)
     if grip.anim then StopAnimTask(ped, Tune.reeling.dict, Tune.reeling.anim, 2.0) end
     RemoveWeaponFromPed(ped, w)
     SetCurrentPedWeapon(ped, grip.prevWeapon ~= w and grip.prevWeapon or `WEAPON_UNARMED`, true)
@@ -767,6 +846,8 @@ CreateThread(function()
                 grip.anim = false
             end
             for _, c in ipairs(GRIP_BLOCKED) do DisableControlAction(0, c, true) end
+            local carrying = dep and dep.carried and not IsEntityDead(ped) and not IsPedInAnyVehicle(ped, false)
+            updateHold(ped, carrying and (IsDisabledControlPressed(0, CONTROL_AIM) and Tune.carry.aim or Tune.carry.hold) or nil)
             if sim and not sim.carried and not IsPedInAnyVehicle(ped, false)
                 and (IsDisabledControlJustPressed(0, CONTROL_SCROLL_DOWN) or IsDisabledControlJustPressed(0, CONTROL_SCROLL_UP))
                 and GetGameTimer() - lastScroll >= 50 then
@@ -815,20 +896,17 @@ RegisterCommand('stopsticks_drop', function()
 end, false)
 RegisterKeyMapping('stopsticks_drop', 'Stop sticks: drop string', 'keyboard', Config.dropKey)
 
--- One third-eye option that plays the pickup animation and fires a server event
 local function option(event, icon, label, id)
     return {{ name = event, icon = icon, label = label, distance = Shared.interactDistance,
               onSelect = function() playPickup(); TriggerServerEvent(event, id) end }}
 end
 
--- Is this a police car with its trunk open?
 local function trunkReady(veh)
     if GetVehicleClass(veh) ~= 18 or IsPedInAnyVehicle(PlayerPedId(), false) then return false end
     return GetVehicleDoorAngleRatio(veh, Tune.trunk.doorIndex) >= Tune.trunk.openThreshold
 end
 
 local trunkBusy = false
--- Play the trunk animation, then fire a server event
 local function trunkAction(event, id)
     if trunkBusy then return end
     trunkBusy = true
@@ -854,7 +932,6 @@ exports.ox_target:addGlobalVehicle({
       onSelect = function() trunkAction('stopsticks:store', (myHeld())) end },
 })
 
--- Add, move or remove a third-eye sphere zone
 -- Sphere zones: the props have no collision for the target raycast
 local function setZone(sim, key, pos, radius, options)
     local z = sim[key]
@@ -889,3 +966,5 @@ RegisterNetEvent('stopsticks:notify', function(msg)
     AddTextComponentSubstringPlayerName(msg)
     EndTextCommandThefeedPostTicker(false, false)
 end)
+
+exports('useItem', function() TriggerServerEvent('stopsticks:useItem') end)

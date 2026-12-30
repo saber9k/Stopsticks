@@ -1,6 +1,6 @@
--- Settings you can change
 Config = {
-    permission = 'stopsticks.use', -- ACE needed to use stop sticks; false = everyone
+    permission = 'stopsticks.use', -- ACE needed to use stop sticks; false = everyone (job checks: server/integration.lua)
+    inventory = false,        -- true = the folded sticks are an item; set up server/integration.lua first
     dropKey = 'G',            -- default key to drop the string (players can rebind it)
     stringLength = 30.0,      -- metres of pull string on the reel
     throwRange = 25.0,        -- metres, furthest throw
@@ -11,10 +11,8 @@ Config = {
     rimSpeed = 120.0,         -- km/h; hit faster than this and the tire shreds to the rim
 }
 
-
 Shared = {
-    stickLength = 3.586,      -- the stick model's length
-    stickSegments = 8,        -- number of stopsticks_N models
+    stickLength = 3.586,
     stringMin = 0.6,          -- string length when fully reeled in
     interactDistance = 2.5,
     trunkDistance = 4.0,
